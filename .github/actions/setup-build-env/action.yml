@@ -30,6 +30,8 @@ runs:
     - name: Install Python setuptools (macOS)
       if: runner.os == 'macOS'
       shell: bash
+      env:
+        HOMEBREW_NO_AUTO_UPDATE: '1'
       run: brew install python-setuptools
 
     - name: Select and verify Xcode 26+
@@ -107,18 +109,12 @@ runs:
 
     - name: Cache Rust dependencies
       if: inputs.rust == 'true'
-      uses: actions/cache@v4
+      uses: Swatinem/rust-cache@v2
       with:
-        path: |
-          ~/.cargo/bin/
-          ~/.cargo/registry/index/
-          ~/.cargo/registry/cache/
-          ~/.cargo/git/db/
-          packages/transcribe/target/
-          packages/audio-toolkit/target/
-        key: ${{ runner.os }}-${{ inputs.rust-target || 'default' }}-cargo-${{ hashFiles('**/Cargo.lock') }}
-        restore-keys: |
-          ${{ runner.os }}-${{ inputs.rust-target || 'default' }}-cargo-
+        workspaces: |
+          packages/transcribe -> target
+          packages/audio-toolkit -> target
+        key: ${{ inputs.rust-target || 'default' }}
 
     - name: Install dependencies
       shell: bash

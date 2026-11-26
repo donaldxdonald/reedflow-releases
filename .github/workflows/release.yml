@@ -238,19 +238,47 @@ jobs:
           fi
 
           APP_ASAR="$APP_PATH/Contents/Resources/app.asar"
-          APP_ASAR="$APP_ASAR" ELECTRON_RUN_AS_NODE=1 "$APP_BINARY" - <<'NODE'
+          APP_UNPACKED="$APP_PATH/Contents/Resources/app.asar.unpacked"
+          APP_ASAR="$APP_ASAR" APP_UNPACKED="$APP_UNPACKED" TARGET_ARCH="${{ matrix.arch }}" ELECTRON_RUN_AS_NODE=1 "$APP_BINARY" - <<'NODE'
+          const fs = require('node:fs')
+          const path = require('node:path')
           ;(async () => {
-            require(process.env.APP_ASAR + '/node_modules/@reedflow/transcribe')
+            const transcribe = require(process.env.APP_ASAR + '/node_modules/@reedflow/transcribe')
+            const engines = transcribe.getAvailableEngines()
+            if (!engines.includes('whisper')) {
+              throw new Error(`@reedflow/transcribe must expose whisper; got ${JSON.stringify(engines)}`)
+            }
+            const manager = new transcribe.WhisperModelManager({ keepAliveMs: 60000, maxModels: 1 })
+            await manager.unloadModel()
+
             const toolkit = require(process.env.APP_ASAR + '/node_modules/@reedflow/audio-toolkit')
             if (toolkit.getAppleSpeechCompiledProfile() !== 'Modern') {
               throw new Error(`Official package must use Modern Apple Speech; got ${toolkit.getAppleSpeechCompiledProfile()}`)
             }
             const capabilities = await toolkit.getAppleSpeechCapabilities('en-US')
-            const engines = capabilities.engines.map((engine) => engine.engine)
-            if (!engines.includes('SfSpeech')) {
-              throw new Error(`Official package must keep SFSpeech fallback; engines=${JSON.stringify(engines)}`)
+            const speechEngines = capabilities.engines.map((engine) => engine.engine)
+            if (!speechEngines.includes('SfSpeech')) {
+              throw new Error(`Official package must keep SFSpeech fallback; engines=${JSON.stringify(speechEngines)}`)
             }
-            console.log('Packaged native modules load with modern Apple Speech and SFSpeech fallback')
+
+            const ffmpegBin = path.join(process.env.APP_UNPACKED, 'node_modules/ffmpeg-static/ffmpeg')
+            const ffprobeDir = path.join(process.env.APP_UNPACKED, 'node_modules/ffprobe-static/bin')
+            const ffprobeBin = path.join(ffprobeDir, 'darwin', process.env.TARGET_ARCH, 'ffprobe')
+            if (!fs.existsSync(ffmpegBin) || !fs.existsSync(ffprobeBin)) {
+              throw new Error(`Expected unpacked ffmpeg/ffprobe binaries at ${ffmpegBin} and ${ffprobeBin}`)
+            }
+            const forbiddenDirs = [
+              path.join(ffprobeDir, 'linux'),
+              path.join(ffprobeDir, 'win32'),
+              path.join(ffprobeDir, 'darwin', process.env.TARGET_ARCH === 'arm64' ? 'x64' : 'arm64'),
+            ]
+            for (const forbidden of forbiddenDirs) {
+              if (fs.existsSync(forbidden)) {
+                throw new Error(`Unexpected non-target ffprobe directory packaged: ${forbidden}`)
+              }
+            }
+
+            console.log('Packaged native modules (transcribe-cpp, audio-toolkit, ffmpeg/ffprobe) verified')
           })().catch((error) => {
             console.error(error)
             process.exit(1)
@@ -310,7 +338,56 @@ jobs:
           cp dist/x64/*.dmg dist/x64/*.zip dist/release/ 2>/dev/null || true
           cp dist/x64/*.blockmap dist/release/ 2>/dev/null || true
 
-          cp dist/arm64/latest-mac.yml dist/release/latest-mac.yml
+          python3 - <<'PY'
+          import pathlib, re
+
+          def parse_files_block(text: str):
+              lines = text.splitlines()
+              header, files, footer = [], [], []
+              state = "header"
+              current = []
+              for line in lines:
+                  if state == "header":
+                      header.append(line)
+                      if line.strip() == "files:":
+                          state = "files"
+                  elif state == "files":
+                      if line.startswith("  - "):
+                          if current:
+                              files.append("\n".join(current))
+                          current = [line]
+                      elif line.startswith("    "):
+                          current.append(line)
+                      else:
+                          if current:
+                              files.append("\n".join(current))
+                              current = []
+                          state = "footer"
+                          footer.append(line)
+                  else:
+                      footer.append(line)
+              if current:
+                  files.append("\n".join(current))
+              return header, files, footer
+
+          arm64_text = pathlib.Path("dist/arm64/latest-mac.yml").read_text(encoding="utf-8")
+          x64_text = pathlib.Path("dist/x64/latest-mac.yml").read_text(encoding="utf-8")
+          header, arm_files, footer = parse_files_block(arm64_text)
+          _, x64_files, _ = parse_files_block(x64_text)
+
+          seen = set()
+          merged_files = []
+          for entry in arm_files + x64_files:
+              m = re.search(r"url:\s*(\S+)", entry)
+              key = m.group(1) if m else entry
+              if key not in seen:
+                  seen.add(key)
+                  merged_files.append(entry)
+
+          output = "\n".join(header + merged_files + footer) + "\n"
+          pathlib.Path("dist/release/latest-mac.yml").write_text(output, encoding="utf-8")
+          print(output)
+          PY
 
           echo "Release artifacts:"
           ls -la dist/release/
