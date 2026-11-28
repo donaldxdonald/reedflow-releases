@@ -14,6 +14,16 @@ on:
         description: "Version to release (e.g., 1.0.0). Optional if reedflow_ref is a v* tag."
         required: false
         type: string
+      draft:
+        description: "Publish as a GitHub Draft Release for manual verification before rolling out to auto-updater"
+        required: false
+        default: true
+        type: boolean
+      prerelease:
+        description: "Mark the GitHub Release as a prerelease (auto-enabled for v*-beta* / v*-rc* tags)"
+        required: false
+        default: false
+        type: boolean
 
 permissions:
   contents: write
@@ -30,6 +40,8 @@ jobs:
       reedflow_ref: ${{ steps.meta.outputs.reedflow_ref }}
       release_tag: ${{ steps.meta.outputs.release_tag }}
       release_notes_path: ${{ steps.meta.outputs.release_notes_path }}
+      is_draft: ${{ steps.meta.outputs.is_draft }}
+      is_prerelease: ${{ steps.meta.outputs.is_prerelease }}
     steps:
       - name: Validate required secrets
         run: |
@@ -52,9 +64,13 @@ jobs:
           if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
             REEDFLOW_REF="${{ inputs.reedflow_ref }}"
             INPUT_VERSION="${{ inputs.version }}"
+            IS_DRAFT="${{ inputs.draft }}"
+            IS_PRERELEASE="${{ inputs.prerelease }}"
           else
             REEDFLOW_REF="${{ github.ref_name }}"
             INPUT_VERSION=""
+            IS_DRAFT="true"
+            IS_PRERELEASE="false"
           fi
 
           if [ -n "$INPUT_VERSION" ]; then
@@ -77,11 +93,17 @@ jobs:
             exit 1
           fi
 
+          if [[ "$RELEASE_TAG" == *-* ]]; then
+            IS_PRERELEASE="true"
+          fi
+
           RELEASE_NOTES_PATH="apps/desktop/release-notes/${RELEASE_TAG}.md"
 
           echo "reedflow_ref=$REEDFLOW_REF" >> "$GITHUB_OUTPUT"
           echo "release_tag=$RELEASE_TAG" >> "$GITHUB_OUTPUT"
           echo "release_notes_path=$RELEASE_NOTES_PATH" >> "$GITHUB_OUTPUT"
+          echo "is_draft=${IS_DRAFT:-true}" >> "$GITHUB_OUTPUT"
+          echo "is_prerelease=${IS_PRERELEASE:-false}" >> "$GITHUB_OUTPUT"
 
       - name: Checkout private source repo
         uses: actions/checkout@v4
@@ -89,24 +111,19 @@ jobs:
           repository: donaldxdonald/reedflow
           ref: ${{ steps.meta.outputs.reedflow_ref }}
           token: ${{ secrets.REEDFLOW_REPO_TOKEN }}
-          fetch-depth: 0
+          fetch-depth: 1
 
       - name: Setup build environment
         uses: ./.github/actions/setup-build-env
 
-      - name: Run linting
-        run: pnpm lint
+      - name: Run desktop linting
+        run: pnpm --filter Reedflow lint
 
-      - name: Run type checking
-        run: pnpm typecheck
+      - name: Run desktop type checking
+        run: pnpm --filter Reedflow typecheck
 
-      - name: Validate release notes exist
-        run: |
-          RELEASE_NOTES_PATH="${{ steps.meta.outputs.release_notes_path }}"
-          if [ ! -f "$RELEASE_NOTES_PATH" ]; then
-            echo "Missing release notes file: $RELEASE_NOTES_PATH"
-            exit 1
-          fi
+      - name: Validate release notes and changelog
+        run: pnpm --filter Reedflow release:validate-notes -- --version "${{ steps.meta.outputs.release_tag }}"
 
   build:
     if: ${{ !(github.event_name == 'push' && (github.actor == 'github-actions[bot]' || github.triggering_actor == 'github-actions[bot]')) }}
@@ -133,7 +150,7 @@ jobs:
           repository: donaldxdonald/reedflow
           ref: ${{ needs.validate.outputs.reedflow_ref }}
           token: ${{ secrets.REEDFLOW_REPO_TOKEN }}
-          fetch-depth: 0
+          fetch-depth: 1
 
       - name: Setup build environment
         uses: ./.github/actions/setup-build-env
@@ -145,13 +162,8 @@ jobs:
       - name: Prepare pnpm lockfile for electron-builder
         run: ln -sf ../../pnpm-lock.yaml apps/desktop/pnpm-lock.yaml
 
-      - name: Build, Sign, and Notarize
+      - name: Build desktop app and native addons
         env:
-          CSC_LINK: ${{ secrets.CSC_LINK }}
-          CSC_KEY_PASSWORD: ${{ secrets.CSC_KEY_PASSWORD }}
-          APPLE_ID: ${{ secrets.APPLE_ID }}
-          APPLE_APP_SPECIFIC_PASSWORD: ${{ secrets.APPLE_APP_SPECIFIC_PASSWORD }}
-          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
           CARGO_BUILD_TARGET: ${{ matrix.rust-target }}
           REEDFLOW_APPLE_SPEECH_BUILD_PROFILE: modern
           REEDFLOW_ENABLE_APPLE_SPEECH_REALTIME: "1"
@@ -167,16 +179,29 @@ jobs:
           rm -f packages/transcribe/reedflow-transcribe*.node
           rm -f packages/audio-toolkit/audio-toolkit*.node
 
-          # Build app code first, then package with electron-builder.
-          # Explicitly disable electron-builder publishing; publishing happens in the `publish` job.
-          pnpm --filter Reedflow build
+          # Typecheck already passed in the `validate` job; build native deps and bundle app code.
+          pnpm --filter Reedflow build:ci
 
+      - name: Run desktop unit tests (arm64)
+        if: matrix.arch == 'arm64'
+        run: pnpm --filter Reedflow test:node
+
+      - name: Package, Sign, and Notarize
+        env:
+          CSC_LINK: ${{ secrets.CSC_LINK }}
+          CSC_KEY_PASSWORD: ${{ secrets.CSC_KEY_PASSWORD }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_APP_SPECIFIC_PASSWORD: ${{ secrets.APPLE_APP_SPECIFIC_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          npm_config_arch: ${{ matrix.arch }}
+        run: |
           if [ "${{ matrix.arch }}" = "x64" ]; then
             ARCH_FLAG="--x64"
           else
             ARCH_FLAG="--arm64"
           fi
 
+          # Explicitly disable electron-builder publishing; publishing happens in the `publish` job.
           pnpm --filter Reedflow exec electron-builder --mac "$ARCH_FLAG" --publish never
 
       - name: Run smoke test
@@ -315,7 +340,7 @@ jobs:
           repository: donaldxdonald/reedflow
           ref: ${{ needs.validate.outputs.reedflow_ref }}
           token: ${{ secrets.REEDFLOW_REPO_TOKEN }}
-          fetch-depth: 0
+          fetch-depth: 1
 
       - name: Download arm64 artifacts
         uses: actions/download-artifact@v4
@@ -329,7 +354,7 @@ jobs:
           name: macos-x64
           path: dist/x64
 
-      - name: Merge latest-mac.yml manifests
+      - name: Merge and verify latest-mac.yml manifests
         run: |
           mkdir -p dist/release
 
@@ -339,7 +364,7 @@ jobs:
           cp dist/x64/*.blockmap dist/release/ 2>/dev/null || true
 
           python3 - <<'PY'
-          import pathlib, re
+          import pathlib, re, sys
 
           def parse_files_block(text: str):
               lines = text.splitlines()
@@ -384,7 +409,28 @@ jobs:
                   seen.add(key)
                   merged_files.append(entry)
 
+          release_dir = pathlib.Path("dist/release")
+          zip_urls = []
+          for entry in merged_files:
+              url_match = re.search(r"url:\s*(\S+)", entry)
+              sha_match = re.search(r"sha512:\s*(\S+)", entry)
+              if not url_match or not sha_match:
+                  sys.exit(f"Malformed manifest entry (missing url or sha512):\n{entry}")
+              filename = url_match.group(1)
+              if not (release_dir / filename).is_file():
+                  sys.exit(f"Manifest references missing artifact file: {filename}")
+              if filename.endswith(".zip"):
+                  zip_urls.append(filename)
+
+          if not any("arm64" in url for url in zip_urls):
+              sys.exit(f"Merged latest-mac.yml is missing arm64 zip entry: {zip_urls}")
+          if not any("x64" in url for url in zip_urls):
+              sys.exit(f"Merged latest-mac.yml is missing x64 zip entry: {zip_urls}")
+
           output = "\n".join(header + merged_files + footer) + "\n"
+          if not re.search(r"^version:\s*\S+", output, re.MULTILINE):
+              sys.exit("Merged latest-mac.yml is missing top-level version field")
+
           pathlib.Path("dist/release/latest-mac.yml").write_text(output, encoding="utf-8")
           print(output)
           PY
@@ -397,8 +443,8 @@ jobs:
         with:
           tag_name: ${{ needs.validate.outputs.release_tag }}
           target_commitish: main
-          draft: false
-          prerelease: false
+          draft: ${{ needs.validate.outputs.is_draft == 'true' }}
+          prerelease: ${{ needs.validate.outputs.is_prerelease == 'true' }}
           generate_release_notes: false
           body_path: ${{ needs.validate.outputs.release_notes_path }}
           token: ${{ github.token }}

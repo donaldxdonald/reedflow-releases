@@ -27,12 +27,17 @@ runs:
       with:
         node-version: ${{ inputs.node-version }}
 
-    - name: Install Python setuptools (macOS)
+    - name: Ensure Python setuptools (macOS)
       if: runner.os == 'macOS'
       shell: bash
       env:
         HOMEBREW_NO_AUTO_UPDATE: '1'
-      run: brew install python-setuptools
+      run: |
+        if python3 -c "import setuptools" >/dev/null 2>&1; then
+          echo "Python setuptools already available"
+        else
+          brew install python-setuptools
+        fi
 
     - name: Select and verify Xcode 26+
       if: runner.os == 'macOS' && inputs.require-xcode-26 == 'true'
