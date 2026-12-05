@@ -204,119 +204,63 @@ jobs:
           # Explicitly disable electron-builder publishing; publishing happens in the `publish` job.
           pnpm --filter Reedflow exec electron-builder --mac "$ARCH_FLAG" --publish never
 
-      - name: Run smoke test
+      - name: Cache RC smoke model
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/reedflow-rc-smoke/whisper-tiny.en-Q8_0.gguf
+          key: reedflow-rc-smoke-whisper-tiny-en-q8-v1
+
+      - name: Prepare RC smoke fixtures
         run: |
+          set -euo pipefail
+          SMOKE_DIR="$HOME/.cache/reedflow-rc-smoke"
+          mkdir -p "$SMOKE_DIR"
+          MODEL="$SMOKE_DIR/whisper-tiny.en-Q8_0.gguf"
+          if [ ! -f "$MODEL" ]; then
+            curl -fL --retry 3 --retry-delay 2 -o "$MODEL.tmp" \
+              "https://huggingface.co/handy-computer/whisper-tiny.en-gguf/resolve/main/whisper-tiny.en-Q8_0.gguf"
+            mv "$MODEL.tmp" "$MODEL"
+          fi
+          echo "e8c9b73c06344307d8b346e07fbe93dd88d894627854bcff31523f1ce44394fa  $MODEL" | shasum -a 256 -c -
+          say -o "$SMOKE_DIR/speech.aiff" "The quick brown fox jumps over the lazy dog."
+          afconvert -f WAVE -d LEI16@16000 -c 1 "$SMOKE_DIR/speech.aiff" "$SMOKE_DIR/speech.wav"
+          echo "RC_SMOKE_MODEL=$MODEL" >> "$GITHUB_ENV"
+          echo "RC_SMOKE_SPEECH=$SMOKE_DIR/speech.wav" >> "$GITHUB_ENV"
+
+      - name: Run macOS RC smoke
+        run: |
+          set -euo pipefail
           if [ "${{ matrix.arch }}" = "x64" ]; then
             MAC_OUTPUT_DIR="mac"
           else
             MAC_OUTPUT_DIR="mac-arm64"
           fi
-
           APP_PATH=$(find "$PWD/dist/desktop/$MAC_OUTPUT_DIR" -name "*.app" -type d | head -1)
           if [ -z "$APP_PATH" ]; then
-            echo "No .app bundle found"
+            echo "No .app bundle found under dist/desktop/$MAC_OUTPUT_DIR"
             exit 1
           fi
-          echo "Found app at: $APP_PATH"
-
-          if [ "${{ matrix.arch }}" = "x64" ]; then
-            EXPECTED_MACH_ARCH="x86_64"
-          else
-            EXPECTED_MACH_ARCH="arm64"
+          DMG_PATH=$(find "$PWD/dist/desktop" -maxdepth 1 -name "*.dmg" | head -1)
+          ARGS=(
+            --app "$APP_PATH"
+            --arch "${{ matrix.arch }}"
+            --model "$RC_SMOKE_MODEL"
+            --speech "$RC_SMOKE_SPEECH"
+            --report-dir "$PWD/dist/desktop/rc-smoke-${{ matrix.arch }}"
+            --require-transcription
+          )
+          if [ -n "$DMG_PATH" ]; then
+            ARGS+=(--dmg "$DMG_PATH")
           fi
-          echo "Expected Mach-O arch: $EXPECTED_MACH_ARCH"
+          node apps/desktop/scripts/rc-smoke.mjs "${ARGS[@]}"
 
-          APP_BINARY="$APP_PATH/Contents/MacOS/Reedflow"
-          APP_FILE_INFO=$(file "$APP_BINARY")
-          echo "App binary: $APP_FILE_INFO"
-          if [[ "$APP_FILE_INFO" != *"$EXPECTED_MACH_ARCH"* ]]; then
-            echo "Packaged app binary architecture mismatch"
-            exit 1
-          fi
-
-          NATIVE_BINDING_PATH=$(find "$APP_PATH/Contents/Resources" -type f -name "reedflow-transcribe*.node" | head -1)
-          if [ -z "$NATIVE_BINDING_PATH" ]; then
-            echo "Native transcribe binding not found in packaged app"
-            exit 1
-          fi
-          echo "Found packaged native binding at: $NATIVE_BINDING_PATH"
-
-          AUDIO_TOOLKIT_BINDING_PATH=$(find "$APP_PATH/Contents/Resources" -type f -name "audio-toolkit*.node" | head -1)
-          if [ -z "$AUDIO_TOOLKIT_BINDING_PATH" ]; then
-            echo "Native audio-toolkit binding not found in packaged app"
-            exit 1
-          fi
-          echo "Found packaged native binding at: $AUDIO_TOOLKIT_BINDING_PATH"
-
-          TRANSCRIBE_FILE_INFO=$(file "$NATIVE_BINDING_PATH")
-          echo "Transcribe binding: $TRANSCRIBE_FILE_INFO"
-          if [[ "$TRANSCRIBE_FILE_INFO" != *"$EXPECTED_MACH_ARCH"* ]]; then
-            echo "Packaged transcribe binding architecture mismatch"
-            exit 1
-          fi
-
-          AUDIO_TOOLKIT_FILE_INFO=$(file "$AUDIO_TOOLKIT_BINDING_PATH")
-          echo "Audio toolkit binding: $AUDIO_TOOLKIT_FILE_INFO"
-          if [[ "$AUDIO_TOOLKIT_FILE_INFO" != *"$EXPECTED_MACH_ARCH"* ]]; then
-            echo "Packaged audio-toolkit binding architecture mismatch"
-            exit 1
-          fi
-
-          APP_ASAR="$APP_PATH/Contents/Resources/app.asar"
-          APP_UNPACKED="$APP_PATH/Contents/Resources/app.asar.unpacked"
-          APP_ASAR="$APP_ASAR" APP_UNPACKED="$APP_UNPACKED" TARGET_ARCH="${{ matrix.arch }}" ELECTRON_RUN_AS_NODE=1 "$APP_BINARY" - <<'NODE'
-          const fs = require('node:fs')
-          const path = require('node:path')
-          ;(async () => {
-            const transcribe = require(process.env.APP_ASAR + '/node_modules/@reedflow/transcribe')
-            const engines = transcribe.getAvailableEngines()
-            if (!engines.includes('whisper')) {
-              throw new Error(`@reedflow/transcribe must expose whisper; got ${JSON.stringify(engines)}`)
-            }
-            const manager = new transcribe.WhisperModelManager({ keepAliveMs: 60000, maxModels: 1 })
-            await manager.unloadModel()
-
-            const toolkit = require(process.env.APP_ASAR + '/node_modules/@reedflow/audio-toolkit')
-            if (toolkit.getAppleSpeechCompiledProfile() !== 'Modern') {
-              throw new Error(`Official package must use Modern Apple Speech; got ${toolkit.getAppleSpeechCompiledProfile()}`)
-            }
-            const capabilities = await toolkit.getAppleSpeechCapabilities('en-US')
-            const speechEngines = capabilities.engines.map((engine) => engine.engine)
-            if (!speechEngines.includes('SfSpeech')) {
-              throw new Error(`Official package must keep SFSpeech fallback; engines=${JSON.stringify(speechEngines)}`)
-            }
-
-            const ffmpegBin = path.join(process.env.APP_UNPACKED, 'node_modules/ffmpeg-static/ffmpeg')
-            const ffprobeDir = path.join(process.env.APP_UNPACKED, 'node_modules/ffprobe-static/bin')
-            const ffprobeBin = path.join(ffprobeDir, 'darwin', process.env.TARGET_ARCH, 'ffprobe')
-            if (!fs.existsSync(ffmpegBin) || !fs.existsSync(ffprobeBin)) {
-              throw new Error(`Expected unpacked ffmpeg/ffprobe binaries at ${ffmpegBin} and ${ffprobeBin}`)
-            }
-            const forbiddenDirs = [
-              path.join(ffprobeDir, 'linux'),
-              path.join(ffprobeDir, 'win32'),
-              path.join(ffprobeDir, 'darwin', process.env.TARGET_ARCH === 'arm64' ? 'x64' : 'arm64'),
-            ]
-            for (const forbidden of forbiddenDirs) {
-              if (fs.existsSync(forbidden)) {
-                throw new Error(`Unexpected non-target ffprobe directory packaged: ${forbidden}`)
-              }
-            }
-
-            console.log('Packaged native modules (transcribe-cpp, audio-toolkit, ffmpeg/ffprobe) verified')
-          })().catch((error) => {
-            console.error(error)
-            process.exit(1)
-          })
-          NODE
-
-          INFO_PLIST="$APP_PATH/Contents/Info.plist"
-          /usr/libexec/PlistBuddy -c 'Print :NSMicrophoneUsageDescription' "$INFO_PLIST"
-          /usr/libexec/PlistBuddy -c 'Print :NSSpeechRecognitionUsageDescription' "$INFO_PLIST"
-
-          codesign -dv --verbose=2 "$APP_PATH" 2>&1 | head -20
-
-          echo "Smoke test passed"
+      - name: Upload RC smoke report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: rc-smoke-${{ matrix.arch }}
+          path: dist/desktop/rc-smoke-${{ matrix.arch }}
+          retention-days: 30
 
       - name: Upload artifacts
         uses: actions/upload-artifact@v4
